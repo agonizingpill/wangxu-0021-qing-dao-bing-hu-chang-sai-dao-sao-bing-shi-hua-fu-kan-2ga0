@@ -29,6 +29,29 @@ HTTP 网关、API、数据库端口依次为 18600、19600、18100，均绑定�
 
 参考只同赛道同壶组比较，至少四条尺寸相近的轨迹。DTW 使用 0.30 m/s 速度差和 0.12 m/s 每采样间隔速度下降量作相对尺度。参考间留一最近邻距离中位数乘 2.8，设 0.24 的下限，得到样本化判准。接口返回最近参考、距离、阈值和样本摘要。阈值属于模拟场景。
 
+## 交叠上报与取证规则更新（北端复勘剧本）
+
+`050_evidence_reconciliation.sql` 把“两笔上报同一段冰、边角与原片重叠”的裁决落到底册：
+
+- `POST /draws/{code}/patch-reports`（operator/admin）登记场务原始上报到 `patch_reports`。上报是主张，不做重叠拒绝；两名场务可并发提交，赛次行锁保证落账串行且各留时间戳。
+- `POST /evidence-rules`（admin）登记取证规则版本（种子含 `R1`）；`POST /draws/{code}/evidence-rule`（admin）为赛次启用规则并执行效力政策：`active` 补丁边界未动的比对按新规则追认有效，`superseded/withdrawn` 旧边界上的比对一律置 `evidence_validity=invalidated`（即使 `throw_comparisons.passed=true`）。
+- `POST /draws/{code}/reconcile`（admin）提交若干上报与唯一 `merged_patch_ref`：纯几何规划（`domain/reconciliation.py:plan_reconciliation`）计算上报间交叠、合并外接边界、与在册片的交叠；被合并边界完整包含的旧片标记 `superseded` 并失效其全部证据；仅部分相交则 409，要求显式裁剪。交叠范围只由合并后的唯一冰面承载一套证据。
+- `GET /draws/{code}/certification-report` 返回每块冰面、每轮每条试滑的 DTW 结果与证据效力、上报台账、复勘交叠台账和九项验收检查。
+- `POST /draws/{code}/start-card` 只统计 `status='active'` 且当前轮左右两侧均有 `passed=true` 且证据有效的补丁，`accepted_patches` 等于在册冰面数；签毕赛次冻结。
+
+一键复现完整剧本（含原片失败-补扫-放行、两笔并发上报、R2 更新、合并片一次掉速失误+唯一补扫+双侧通过、签卡与产物）：
+
+```sh
+# 已按上面的 docker compose 起栈并 seed 后，在 backend 容器内：
+docker compose exec -T -e BASE_URL=http://127.0.0.1:8000 backend \
+  python -m scripts.run_bingwu_scenario
+# 本地裸跑（按 .env 配置 DATABASE_URL/REDIS_URL/PROJECT_ID/JWT_SECRET，
+# 另起 uvicorn main:app --port 18600 与 python -m core.queue_worker）：
+cd backend && python -m scripts.run_bingwu_scenario
+```
+
+剧本固定使用赛次 `DRAW-B11-1640`、卡号 `CARD-B11-1640`，产物写入 `artifacts/bingwu-start-card.{json,md}`（容器内为 `/app/artifacts`，可用 `ARTIFACT_DIR` 覆盖）。纯逻辑测试：`cd backend && python -m pytest tests/ -q`。
+
 Python 3.11/FastAPI 处理 API，PostgreSQL 16 保存业务和任务，Redis 保存健康心跳，Nginx 提供反代，worker 计算轨迹相似度。业务在 `backend/domain`，表约束在 `backend/migrations`，启动种子在 `backend/scripts/seed_demo.py`。本地开发使用 `pip install -r backend/requirements.txt`，配置 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET`、`PROJECT_ID` 后，从 `backend` 启动 `uvicorn main:app` 和 `python -m core.queue_worker`。角色定义见 `001_core.sql` 和路由权限依赖。左右侧由 `patch_geometry.py` 派生、在 `030_stone_throws.sql` 约束。赛次状态在 `010_ice_schedule.sql` 与 `draw_certification.py`。许可证见 [LICENSE](LICENSE)。
 
 ## 目录结构
@@ -49,12 +72,19 @@ Python 3.11/FastAPI 处理 API，PostgreSQL 16 保存业务和任务，Redis 保
 │   │   ├── trajectory_dtw.py      用动态时间规整比较试滑轨迹
 │   │   ├── repair_release.py      处理补扫后的复勘放行
 │   │   ├── draw_certification.py  保存开赛轮次的裁判认证
+│   │   ├── evidence_rules.py      取证规则版本、规则启用与证据效力政策
+│   │   ├── patch_reports.py       场务交叠上报底账（并发受理）
+│   │   ├── reconciliation.py      交叠几何规划与合并复勘裁决
+│   │   ├── evidence_routes.py     规则、上报、复勘与证据说明路由
 │   │   ├── tasks.py               为 worker 注册本项目的异步任务
 │   │   └── seed.py                准备业务演示数据
 │   ├── migrations/                按编号执行的 PostgreSQL 迁移，覆盖赛道赛程、扫冰范围、试石与开赛凭据
-│   │   └── 001_core.sql           创建账号、审计事件和任务队列表
-│   └── scripts/                   演示环境初始化命令
-│       └── seed_demo.py           初始化演示账号并导入业务样例
+│   │   ├── 001_core.sql           创建账号、审计事件和任务队列表
+│   │   └── 050_evidence_reconciliation.sql  取证规则、上报底账、复勘台账与证据效力
+│   ├── scripts/                   演示环境初始化命令
+│   │   ├── seed_demo.py           初始化演示账号并导入业务样例
+│   │   └── run_bingwu_scenario.py 北端交叠上报+规则更新+签卡的一键剧本
+│   └── tests/                     交叠几何与 DTW 判准纯逻辑测试
 ├── gateway/                       Nginx 网关配置
 │   └── default.conf               转发 HTTP 请求到 API，并限制登录频率
 ├── .env.example                   本地启动所需的环境变量示例

@@ -31,10 +31,19 @@ def accept(conn, code, patch_ref, actor):
     patch = patch_geometry.get(conn, code, patch_ref)
     if patch["accepted_by"]:
         return patch
+    if patch["status"] != "active":
+        raise DomainError(409, f"Patch {patch_ref} is {patch['status']} and cannot be accepted")
     passes = trial_throws.results(conn, code, patch_ref, patch["current_round"])
-    if {row["side"] for row in passes if row["passed"]} != {"left", "right"}:
-        raise DomainError(409, "Patch needs passing left and right throws in the same sweep round")
+    valid_sides = {
+        row["side"] for row in passes
+        if row["passed"] is True and row["evidence_valid"] is not False
+    }
+    if valid_sides != {"left", "right"}:
+        raise DomainError(409, "Patch needs valid passing left and right throws in the same sweep round")
+    draw = sheets.get_draw(conn, code)
     return conn.execute(
-        "UPDATE repair_patches SET accepted_by=%s WHERE draw_code=%s AND patch_ref=%s RETURNING *",
-        (actor, code, patch_ref),
+        "UPDATE repair_patches SET accepted_by=%s, "
+        "evidence_rule=COALESCE(evidence_rule,%s) "
+        "WHERE draw_code=%s AND patch_ref=%s RETURNING *",
+        (actor, draw["active_rule"], code, patch_ref),
     ).fetchone()

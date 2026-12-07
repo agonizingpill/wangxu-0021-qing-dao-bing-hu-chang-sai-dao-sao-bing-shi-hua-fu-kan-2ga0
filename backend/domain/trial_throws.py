@@ -40,18 +40,31 @@ def run_comparison(conn, tag):
         raise DomainError(404, "Instrumented throw not found")
     draw = sheets.get_draw(conn, trial["draw_code"], change=True)
     result = trajectory_dtw.compare(trial["speed_ms"], reference_book.for_draw(conn, draw))
-    return conn.execute(
+    comparison = conn.execute(
         "INSERT INTO throw_comparisons(throw_tag,best_reference,distance,pass_limit,passed,samples,training_digest) "
         "VALUES (%(tag)s,%(best_reference)s,%(distance)s,%(pass_limit)s,%(passed)s,%(samples)s,%(training_digest)s) "
         "RETURNING *",
         {"tag": tag, **result},
     ).fetchone()
+    # Every computed comparison starts valid under the draw's active evidence rule;
+    # boundary reconciliation / rule activation may later invalidate it.
+    conn.execute(
+        "INSERT INTO evidence_validity(throw_tag,rule_version,valid,status,reason,decided_by) "
+        "VALUES (%s,%s,true,'valid','Comparison recorded under the active evidence rule',NULL) "
+        "ON CONFLICT (throw_tag) DO UPDATE SET rule_version=EXCLUDED.rule_version, "
+        "valid=true, status='valid', reason=EXCLUDED.reason, decided_at=now()",
+        (tag, draw["active_rule"]),
+    )
+    return comparison
 
 
 def results(conn, code, patch_ref, round_number=None):
     return conn.execute(
-        "SELECT t.tag,t.stone_id,t.side,t.lane_cm,t.round_number,c.best_reference,c.distance,c.pass_limit,c.passed "
+        "SELECT t.tag,t.stone_id,t.side,t.lane_cm,t.round_number,c.best_reference,c.distance,"
+        "c.pass_limit,c.passed,v.rule_version AS validity_rule,v.valid AS evidence_valid,"
+        "v.status AS validity_status,v.reason AS validity_reason "
         "FROM clearance_throws t LEFT JOIN throw_comparisons c ON c.throw_tag=t.tag "
+        "LEFT JOIN evidence_validity v ON v.throw_tag=t.tag "
         "WHERE t.draw_code=%s AND t.patch_ref=%s AND (%s::int IS NULL OR t.round_number=%s) "
         "ORDER BY t.round_number,t.side",
         (code, patch_ref, round_number, round_number),
